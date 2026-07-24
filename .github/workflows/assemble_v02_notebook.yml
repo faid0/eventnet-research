@@ -24,11 +24,11 @@ jobs:
           p = Path('EventNet_V02_Colab.ipynb')
           b = p.read_bytes()
           obj = json.loads(b)
+          git_sha = hashlib.sha1(b'blob ' + str(len(b)).encode() + bytes([0]) + b).hexdigest()
+          print('assembled', len(b), 'bytes', len(obj.get('cells', [])), 'cells', git_sha, flush=True)
           assert obj['nbformat'] == 4
           assert len(obj['cells']) == 37
-          git_sha = hashlib.sha1(f'blob {len(b)}\0'.encode() + b).hexdigest()
           assert git_sha == 'eb4a5f92f774ec4fd058aea0106bffba3bed664a', git_sha
-          print('validated', len(b), 'bytes', len(obj['cells']), 'cells', git_sha)
           PY
       - name: Commit notebook and clean repair files
         shell: bash
