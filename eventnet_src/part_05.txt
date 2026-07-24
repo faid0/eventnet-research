@@ -1,0 +1,97 @@
+atches[:warmup_batches]:
+        model(batch, max_steps_override=max_steps_override)
+    if device.startswith("cuda"):
+        torch.cuda.synchronize()
+    examples = 0
+    t0 = time.perf_counter()
+    for batch in batches[warmup_batches:]:
+        model(batch, max_steps_override=max_steps_override)
+        examples += batch["label"].numel()
+    if device.startswith("cuda"):
+        torch.cuda.synchronize()
+    elapsed = time.perf_counter() - t0
+    return {
+        "seconds": elapsed,
+        "examples": float(examples),
+        "ms_per_example": 1000.0 * elapsed / max(examples, 1),
+    }
+
+
+def make_loader(dataset: Dataset, batch_size: int, shuffle: bool, device: str) -> DataLoader:
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=0,
+        pin_memory=device.startswith("cuda"),
+    )
+
+
+def make_default_models(cfg: Config) -> Dict[str, nn.Module]:
+    return {
+        "fixed_8": FixedDenseGNN(3, cfg.hidden_dim, cfg.train_max_hops, cfg.leak),
+        "dense_adaptive": AdaptiveDenseGNN(
+            3, cfg.hidden_dim, cfg.train_max_steps, cfg.leak,
+            cfg.halt_threshold, cfg.halt_patience, cfg.min_halt_steps,
+        ),
+        "event_learned": LearnedEventGNN(
+            3,
+            cfg.hidden_dim,
+            cfg.top_k,
+            cfg.train_max_steps,
+            cfg.leak,
+            cfg.event_threshold,
+            cfg.event_decay,
+            cfg.event_gain,
+            cfg.bidirectional_events,
+            cfg.wake_target,
+            cfg.scheduler_temperature,
+            cfg.scheduler_event_bias,
+            cfg.halt_threshold,
+            cfg.halt_patience,
+            cfg.min_halt_steps,
+        ),
+    }
+
+
+def make_dataset(
+    n_samples: int,
+    hop_min: int,
+    hop_max: int,
+    cfg: Config,
+    seed: int,
+    exact_hops: Optional[int] = None,
+    task: Optional[str] = None,
+) -> SyntheticGraphDataset:
+    return SyntheticGraphDataset(
+        n_samples,
+        hop_min,
+        hop_max,
+        cfg.max_nodes,
+        cfg.distractors,
+        seed,
+        task=task or cfg.task,
+        exact_hops=exact_hops,
+    )
+
+
+if __name__ == "__main__":
+    cfg = Config(
+        hidden_dim=24,
+        batch_size=32,
+        train_min_steps=8,
+        train_max_steps=12,
+        test_max_steps=20,
+        test_max_hops=16,
+        top_k=4,
+        device="cpu",
+    )
+    seed_everything(cfg.seed)
+    train_ds = make_dataset(384, 1, cfg.train_max_hops, cfg, cfg.seed)
+    val_ds = make_dataset(128, 1, cfg.train_max_hops, cfg, cfg.seed + 1)
+    train_loader = make_loader(train_ds, cfg.batch_size, True, cfg.device)
+    val_loader = make_loader(val_ds, cfg.batch_size, False, cfg.device)
+    for name, model in make_default_models(cfg).items():
+        print("\n", name, count_parameters(model))
+        model, _ = train_model(model, train_loader, val_loader, cfg, epochs=1)
+        print(evaluate(model, val_loader, cfg.device, cfg.test_max_steps))
