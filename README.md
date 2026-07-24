@@ -1,62 +1,54 @@
 # EventNet V0.1
 
-Next research iteration of the event-recurrent prototype.
+Research prototype for selective recurrent/event-driven computation on variable-depth graph tasks.
 
-## What changed from V0
+## Current Colab workflow
 
-- Learned neural scheduler for top-k event routing.
-- Straight-through differentiable routing during training.
-- Separate learned completion/halting head; answer confidence is never used for stopping.
-- Halting supervision uses actual reachable graph work (`completion_steps`).
-- Randomized long-horizon training (8–32 recurrent steps) while task depth remains 1–8.
-- Adaptive dense recurrent baseline with the same learned halting mechanism.
-- Positive/negative accuracy reported separately.
-- Optional directionality and top-k/halting ablations.
+The current simple inline-code notebook is:
 
-## Colab workflow
+- `EventNet_V01_Colab.ipynb`
 
-The tested V0.1 project is stored in `eventnet_v01.zip`.
+The audited package is:
 
-In Colab:
+- `EventNet_V01_Audited_Colab.zip`
 
-```python
-!git clone https://github.com/faid0/eventnet-research.git
-%cd eventnet-research
-!unzip -o eventnet_v01.zip
-%cd eventnet_v01
-!pip install -r requirements.txt
-```
+The audited package contains `EventNet_V01_Colab_audited.ipynb`, which adds:
 
-Then run the experiment:
+- scheduler ablation: learned vs priority-only vs random routing;
+- dense halting ablation: learned halting vs forced full 64-step computation;
+- CSV export for main results and audits;
+- PNG plots;
+- training-history CSVs;
+- model checkpoints;
+- `config.json` and `summary.txt`;
+- automatic creation/download of `eventnet_v01_results.zip` after a run.
+
+For the serious comparison, set:
 
 ```python
-!python run_v01.py --quick
+QUICK_MODE = False
 ```
 
-For the full run:
+Run the notebook top-to-bottom. At the end, send back the generated `eventnet_v01_results.zip`; it contains everything needed to inspect the run without copying notebook output manually.
 
-```python
-!python run_v01.py
-```
+## Why the audit matters
 
-Future updates only require:
+The original reachability benchmark strongly favors event-driven frontier propagation. On a mostly chain-shaped graph, updating one node naturally wakes its outgoing neighbor, and `top_k=6` often leaves the learned scheduler with little real choice.
 
-```python
-!git pull
-```
+Therefore the current strong long-depth result should be interpreted primarily as evidence for **sparse event-driven recurrent propagation**, not yet as proof that the learned scheduler itself is superior.
 
-## Local smoke test
+The scheduler and dense-halting audits are intended to separate those effects.
 
-```bash
-unzip -o eventnet_v01.zip
-cd eventnet_v01
-python tests_v01.py
-```
+## Main models
+
+- `fixed_8`: fixed-depth dense recurrent baseline.
+- `dense_adaptive`: dense recurrent model with learned halting.
+- `event_learned`: sparse event-driven recurrent model with a learned scheduler.
 
 ## Important implementation detail
 
-During training, EventNet computes candidate updates densely and applies a straight-through hard top-k gate. This is intentional: it lets task gradients train the scheduler. During evaluation, only selected node states use the expensive recurrent update. Dense message construction and scheduler scoring are still present in V0.1, so logical update savings should not yet be interpreted as equivalent wall-clock savings.
+Logical update counts are architectural measurements, not equivalent GPU FLOPs. Message construction and scheduler scoring are still dense in V0.1, so wall-clock optimization is a later engineering stage.
 
 ## Next research gate
 
-Do not add online plastic weights until V0.1 establishes that routing + halting generalize across at least two variable-depth synthetic tasks. If they do, V0.2 should add low-rank fast weights and a one-shot associative-memory benchmark.
+Before adding plastic weights or continual learning, the model should survive a harder benchmark with many simultaneous candidate nodes, decoy branches, cycles, and alternative routes. That benchmark will test whether learned routing really decides **where computation is worth spending** rather than simply propagating an event down a chain.
