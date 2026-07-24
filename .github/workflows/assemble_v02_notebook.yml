@@ -12,8 +12,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.ref }}
-      - name: Assemble, validate, and commit
+      - name: Assemble, validate, and write notebook
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
           set -euo pipefail
           for i in $(seq -w 0 10); do test -f v02_b64/part_$i; done
@@ -23,31 +27,29 @@ jobs:
           from pathlib import Path
           p = Path('EventNet_V02_Colab.ipynb')
           b = p.read_bytes()
-          status = []
-          try:
-              obj = json.loads(b)
-              cells = len(obj.get('cells', []))
-              nbformat = obj.get('nbformat')
-              json_ok = True
-          except Exception as e:
-              cells = -1
-              nbformat = None
-              json_ok = False
-              status.append(f'json_error={e!r}')
+          obj = json.loads(b)
           git_sha = hashlib.sha1(b'blob ' + str(len(b)).encode() + bytes([0]) + b).hexdigest()
-          ok = json_ok and nbformat == 4 and cells == 37 and git_sha == 'eb4a5f92f774ec4fd058aea0106bffba3bed664a'
-          status.insert(0, f'ok={ok}')
-          status.insert(1, f'bytes={len(b)}')
-          status.insert(2, f'cells={cells}')
-          status.insert(3, f'nbformat={nbformat}')
-          status.insert(4, f'git_sha={git_sha}')
-          Path('repair_status.txt').write_text('\n'.join(status) + '\n')
-          print('\n'.join(status), flush=True)
-          if not ok:
-              p.unlink(missing_ok=True)
+          print('assembled', len(b), 'bytes', len(obj.get('cells', [])), 'cells', git_sha, flush=True)
+          assert obj['nbformat'] == 4
+          assert len(obj['cells']) == 37
+          assert git_sha == 'eb4a5f92f774ec4fd058aea0106bffba3bed664a', git_sha
           PY
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add EventNet_V02_Colab.ipynb repair_status.txt 2>/dev/null || git add repair_status.txt
-          git commit -m 'Assemble validated EventNet V0.2 notebook' || exit 0
-          git push origin HEAD:${{ github.event.pull_request.head.ref }}
+          python - <<'PY'
+          import base64, json, os, urllib.request
+          from pathlib import Path
+          repo = os.environ['REPO']
+          branch = os.environ['BRANCH']
+          token = os.environ['GH_TOKEN']
+          path = 'EventNet_V02_Colab.ipynb'
+          api = f'https://api.github.com/repos/{repo}/contents/{path}?ref={branch}'
+          req = urllib.request.Request(api, headers={'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'})
+          with urllib.request.urlopen(req) as r:
+              current = json.load(r)
+          content = base64.b64encode(Path(path).read_bytes()).decode()
+          payload = json.dumps({'message':'Repair full EventNet V0.2 Colab notebook','content':content,'sha':current['sha'],'branch':branch}).encode()
+          put = urllib.request.Request(f'https://api.github.com/repos/{repo}/contents/{path}', data=payload, method='PUT', headers={'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type':'application/json'})
+          with urllib.request.urlopen(put) as r:
+              result = json.load(r)
+          print('wrote', result['content']['sha'], flush=True)
+          assert result['content']['sha'] == 'eb4a5f92f774ec4fd058aea0106bffba3bed664a'
+          PY
