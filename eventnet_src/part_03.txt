@@ -1,0 +1,132 @@
+max(masked_scores / max(self.scheduler_temperature, 1e-4), dim=1)
+        soft = torch.nan_to_num(soft, nan=0.0)
+        soft = soft * valid.float()
+        soft = soft / soft.sum(dim=1, keepdim=True).clamp_min(1e-8)
+        soft_gate = (soft * float(k)).clamp(0.0, 1.0)
+        gate = hard + soft_gate - soft_gate.detach()
+        entropy = -(soft.clamp_min(1e-8) * soft.clamp_min(1e-8).log()).sum(dim=1)
+        return hard, gate, entropy
+
+    def forward(
+        self,
+        batch: Dict[str, torch.Tensor],
+        max_steps_override: Optional[int] = None,
+        return_aux: bool = False,
+        return_trace: bool = False,
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        x, mask = batch["x"], batch["node_mask"]
+        adj = batch["adj"].float()
+        source, target = batch["source"], batch["target"]
+        b, n, _ = x.shape
+        d = self.core.hidden_dim
+        max_steps = self.max_steps if max_steps_override is None else max_steps_override
+
+        h = self.core.initial_state(x, mask)
+        priority = self._initial_priority(x, mask, source, target)
+        live = torch.ones(b, dtype=torch.bool, device=x.device)
+        stable_count = torch.zeros(b, dtype=torch.long, device=x.device)
+        logical_updates = torch.zeros(b, device=x.device)
+        steps_used = torch.zeros(b, device=x.device)
+
+        logits_seq: List[torch.Tensor] = []
+        halt_seq: List[torch.Tensor] = []
+        entropy_seq: List[torch.Tensor] = []
+        active_trace: List[torch.Tensor] = []
+        priority_trace: List[torch.Tensor] = []
+        halt_trace: List[torch.Tensor] = []
+
+        for step in range(max_steps):
+            msg_in, msg_out = graph_messages(adj, h)
+            learned_scores = self.scheduler(h, x, msg_in, msg_out, priority)
+            # Event magnitude is a useful inductive bias, but the scheduler can reorder nodes.
+            scores = learned_scores + self.scheduler_event_bias * torch.log(priority.clamp_min(1e-8))
+            candidates = (priority > self.event_threshold) & mask
+            hard, gate, entropy = self._scheduler_gate(scores, candidates, live)
+
+            if self.training:
+                # Dense proposal + straight-through sparse gate: training stays differentiable.
+                proposed = self.core.update_selected(h, x, msg_in, msg_out)
+                new_h = h + gate.unsqueeze(-1) * (proposed - h)
+                new_h = torch.where(mask.unsqueeze(-1), new_h, h)
+                forward_active = hard.bool()
+            else:
+                # Sparse state-update path used at inference. Messages/scheduler are still dense V0.1 work.
+                k = min(self.top_k, n)
+                masked_scores = scores.masked_fill(~(candidates & live[:, None]), -1e9)
+                top_val, idx = torch.topk(masked_scores, k=k, dim=1)
+                active = top_val > -1e8
+                h_sel = h.gather(1, idx[:, :, None].expand(b, k, d))
+                x_sel = x.gather(1, idx[:, :, None].expand(b, k, x.size(-1)))
+                mi_sel = msg_in.gather(1, idx[:, :, None].expand(b, k, d))
+                mo_sel = msg_out.gather(1, idx[:, :, None].expand(b, k, d))
+                proposed_sel = self.core.update_selected(h_sel, x_sel, mi_sel, mo_sel)
+                new_sel = torch.where(active[:, :, None], proposed_sel, h_sel)
+                new_h = h.scatter(1, idx[:, :, None].expand(b, k, d), new_sel)
+                forward_active = torch.zeros_like(mask)
+                forward_active.scatter_(1, idx, active)
+
+            delta = (new_h - h).norm(dim=-1)
+            h = new_h
+
+            # Consume selected priorities and propagate new events from changed nodes.
+            priority = priority * self.event_decay
+            priority = torch.where(forward_active, torch.zeros_like(priority), priority)
+            event_vec = delta.detach() * forward_active.float()
+            propagated = torch.bmm(event_vec[:, None, :], adj).squeeze(1)
+            if self.bidirectional_events:
+                propagated = propagated + torch.bmm(
+                    event_vec[:, None, :], adj.transpose(1, 2)
+                ).squeeze(1)
+            priority = (priority + self.event_gain * propagated) * mask
+
+            used = forward_active.sum(dim=1).float()
+            logical_updates += used
+            steps_used += live.float()
+
+            logits, halt_logit = self.core.readout(h, source, target, mask)
+            if return_aux:
+                _append_trace(logits_seq, halt_seq, logits, halt_logit)
+                entropy_seq.append(entropy)
+            if return_trace:
+                active_trace.append(used.detach())
+                priority_trace.append(priority.max(dim=1).values.detach())
+                halt_trace.append(torch.sigmoid(halt_logit).detach())
+
+            if not self.training:
+                halt_prob = torch.sigmoid(halt_logit)
+                ready = (halt_prob >= self.halt_threshold) & (steps_used >= self.min_halt_steps)
+                stable_count = torch.where(ready, stable_count + 1, torch.zeros_like(stable_count))
+                quiet = priority.max(dim=1).values <= self.event_threshold
+                live = live & ~(quiet | (stable_count >= self.halt_patience))
+                if not bool(live.any()):
+                    break
+
+        logits, halt_logit = self.core.readout(h, source, target, mask)
+        diag = {
+            "logical_updates": logical_updates,
+            "steps_used": steps_used,
+            "valid_nodes": mask.sum(dim=1).float(),
+            "halt_probability": torch.sigmoid(halt_logit),
+        }
+        if return_aux:
+            diag["step_logits"] = torch.stack(logits_seq, dim=1)
+            diag["halt_logits"] = torch.stack(halt_seq, dim=1)
+            diag["scheduler_entropy"] = torch.stack(entropy_seq, dim=1)
+        if return_trace:
+            diag["active_trace"] = torch.stack(active_trace, dim=1) if active_trace else torch.empty(0)
+            diag["priority_trace"] = torch.stack(priority_trace, dim=1) if priority_trace else torch.empty(0)
+            diag["halt_trace"] = torch.stack(halt_trace, dim=1) if halt_trace else torch.empty(0)
+        return logits, diag
+
+
+def count_parameters(model: nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
+def compute_training_loss(
+    logits: torch.Tensor,
+    diag: Dict[str, torch.Tensor],
+    batch: Dict[str, torch.Tensor],
+    cfg: Config,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    y = batch["l
