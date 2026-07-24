@@ -15,18 +15,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -f v02_stage/part_00
-          test -f v02_stage/part_01
-          test -f v02_stage/part_02
-          test -f v02_stage/part_03
-          cat v02_stage/part_00 v02_stage/part_01 v02_stage/part_02 v02_stage/part_03 > EventNet_V02_Colab.ipynb
+          for i in $(seq -w 0 10); do test -f v02_stage/part_$i; done
+          cat v02_stage/part_* > EventNet_V02_Colab.ipynb
           python - <<'PY'
           import json
           from pathlib import Path
-          p = Path('EventNet_V02_Colab.ipynb')
-          obj = json.loads(p.read_text())
-          assert obj['nbformat'] == 4
-          assert len(obj['cells']) == 37
+          p=Path('EventNet_V02_Colab.ipynb')
+          obj=json.loads(p.read_text())
+          assert obj['nbformat']==4
+          assert len(obj['cells'])==37
           print('validated', p.stat().st_size, 'bytes', len(obj['cells']), 'cells')
           PY
       - name: Commit notebook and clean staging
