@@ -1,0 +1,170 @@
+abel"]
+    hops = batch["hops"]
+    completion_steps = batch.get("completion_steps", hops)
+    final_ce = nn.functional.cross_entropy(logits, y)
+    loss = cfg.final_loss_weight * final_ce
+
+    step_logits = diag.get("step_logits")
+    halt_logits = diag.get("halt_logits")
+    anytime = logits.new_tensor(0.0)
+    halt_loss = logits.new_tensor(0.0)
+    ent_loss = logits.new_tensor(0.0)
+
+    if step_logits is not None:
+        b, t, _ = step_logits.shape
+        # Train correctness only once a sample has had enough physical propagation time.
+        steps = torch.arange(1, t + 1, device=logits.device)[None, :]
+        ready = steps >= completion_steps[:, None]
+        flat_ce = nn.functional.cross_entropy(
+            step_logits.reshape(b * t, 2),
+            y[:, None].expand(b, t).reshape(-1),
+            reduction="none",
+        ).reshape(b, t)
+        anytime = (flat_ce * ready.float()).sum() / ready.float().sum().clamp_min(1.0)
+        loss = loss + cfg.anytime_loss_weight * anytime
+
+    if halt_logits is not None:
+        t = halt_logits.size(1)
+        steps = torch.arange(1, t + 1, device=logits.device)[None, :]
+        done_target = (steps >= (completion_steps[:, None] + cfg.completion_margin)).float()
+        # Pos-weight prevents the many pre-completion zero labels from dominating.
+        halt_loss = nn.functional.binary_cross_entropy_with_logits(halt_logits, done_target)
+        loss = loss + cfg.halt_loss_weight * halt_loss
+
+    if "scheduler_entropy" in diag:
+        # Tiny penalty encourages decisive routing without dominating task learning.
+        ent_loss = diag["scheduler_entropy"].mean()
+        loss = loss + cfg.scheduler_entropy_weight * ent_loss
+
+    return loss, {
+        "final_ce": float(final_ce.detach()),
+        "anytime_ce": float(anytime.detach()),
+        "halt_bce": float(halt_loss.detach()),
+        "scheduler_entropy": float(ent_loss.detach()),
+    }
+
+
+def train_model(
+    model: nn.Module,
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    cfg: Config,
+    epochs: int,
+    verbose: bool = True,
+) -> Tuple[nn.Module, List[Dict[str, float]]]:
+    model = model.to(cfg.device)
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    history: List[Dict[str, float]] = []
+    best_score = -1e9
+    best_state = None
+    runtime_rng = random.Random(cfg.seed + 991)
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        total_loss = total = correct = 0.0
+        loss_parts = {"final_ce": 0.0, "anytime_ce": 0.0, "halt_bce": 0.0, "scheduler_entropy": 0.0}
+
+        for batch in train_loader:
+            batch = move_batch(batch, cfg.device)
+            opt.zero_grad(set_to_none=True)
+            if isinstance(model, FixedDenseGNN):
+                runtime = None
+            else:
+                runtime = runtime_rng.randint(cfg.train_min_steps, cfg.train_max_steps)
+            logits, diag = model(batch, max_steps_override=runtime, return_aux=True)
+            loss, parts = compute_training_loss(logits, diag, batch, cfg)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            opt.step()
+
+            n = batch["label"].numel()
+            total_loss += loss.item() * n
+            total += n
+            correct += (logits.argmax(-1) == batch["label"]).sum().item()
+            for k in loss_parts:
+                loss_parts[k] += parts[k] * n
+
+        val = evaluate(model, val_loader, cfg.device, max_steps_override=cfg.test_max_steps)
+        # Select by accuracy with a very small logical-compute preference.
+        score = val["accuracy"] - 1e-5 * val["avg_updates"]
+        row = {
+            "epoch": epoch,
+            "train_loss": total_loss / max(total, 1),
+            "train_accuracy": correct / max(total, 1),
+            "val_accuracy": val["accuracy"],
+            "val_avg_updates": val["avg_updates"],
+            "val_avg_steps": val["avg_steps"],
+            **{k: v / max(total, 1) for k, v in loss_parts.items()},
+        }
+        history.append(row)
+        if score > best_score:
+            best_score = score
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        if verbose:
+            print(
+                f"epoch {epoch:02d} | loss {row['train_loss']:.4f} | "
+                f"train {row['train_accuracy']:.3f} | val {row['val_accuracy']:.3f} | "
+                f"steps {row['val_avg_steps']:.1f} | updates {row['val_avg_updates']:.1f} | "
+                f"halt {row['halt_bce']:.3f}"
+            )
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    return model, history
+
+
+@torch.no_grad()
+def evaluate(
+    model: nn.Module,
+    loader: DataLoader,
+    device: str,
+    max_steps_override: Optional[int] = None,
+) -> Dict[str, float]:
+    model.eval()
+    total = correct = 0
+    updates = step_sum = node_steps_capacity = 0.0
+    pos_total = pos_correct = neg_total = neg_correct = 0
+    for batch in loader:
+        batch = move_batch(batch, device)
+        logits, diag = model(batch, max_steps_override=max_steps_override)
+        pred = logits.argmax(dim=-1)
+        y = batch["label"]
+        total += y.numel()
+        correct += (pred == y).sum().item()
+        updates += diag["logical_updates"].sum().item()
+        step_sum += diag["steps_used"].sum().item()
+        node_steps_capacity += (diag["valid_nodes"] * diag["steps_used"].clamp_min(1)).sum().item()
+
+        pos = y == 1
+        neg = ~pos
+        pos_total += pos.sum().item()
+        neg_total += neg.sum().item()
+        pos_correct += ((pred == y) & pos).sum().item()
+        neg_correct += ((pred == y) & neg).sum().item()
+
+    return {
+        "accuracy": correct / max(total, 1),
+        "positive_accuracy": pos_correct / max(pos_total, 1),
+        "negative_accuracy": neg_correct / max(neg_total, 1),
+        "avg_updates": updates / max(total, 1),
+        "avg_steps": step_sum / max(total, 1),
+        "active_fraction": updates / max(node_steps_capacity, 1e-9),
+    }
+
+
+@torch.no_grad()
+def benchmark_latency(
+    model: nn.Module,
+    loader: DataLoader,
+    device: str,
+    max_steps_override: Optional[int] = None,
+    max_batches: int = 20,
+    warmup_batches: int = 3,
+) -> Dict[str, float]:
+    model.eval()
+    batches = []
+    for i, batch in enumerate(loader):
+        if i >= max_batches + warmup_batches:
+            break
+        batches.append(move_batch(batch, device))
+    for batch in b
