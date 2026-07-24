@@ -4,12 +4,12 @@ on:
     branches: [main]
     types: [opened, synchronize, reopened]
 permissions:
-  contents: read
+  contents: write
 jobs:
   assemble:
     runs-on: ubuntu-latest
     steps:
-      - name: Diagnose repair chunks
+      - name: Reconstruct, validate, and write notebook
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -17,30 +17,61 @@ jobs:
         run: |
           python - <<'PY'
           import base64, hashlib, json, os, urllib.request
-          expected = [
-            '9bd89073fa9c751e9a0a1bec6ceae647717e0f66',
-            'c206b348d8edccd5d38d2ec8557c6fabbbee09f8',
-            '417358b51feb4ac41f1f3dc1f3e764422158fbb7',
-            '54e391a68b1d1da434395c2cdb306fc21ed974e0',
-            '9b7948db196bab9b0c3b78fdc1cf46529201c44b',
-            '0fe7dd5eb6ba00c38845793cd2a40c5947aad6ac',
-            'edf7dec4c4813684a4799afb6bde210369a7f8b0',
-            'eb2a3e8d930c2b34780013f0cbceedc194dc3d21',
-            'caf0fa88ebbf65fe14bdaaa8ca86999be515a6ef',
-            'b7b3b8ad79d524bbcb2bfe6a89e14887992a4500',
-            'd9777397c54477ab0e9e1f3c50c359299e4ff76f',
-          ]
-          repo=os.environ['REPO']; branch=os.environ['BRANCH']; token=os.environ['GH_TOKEN']
-          headers={'Authorization':f'Bearer {token}','Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'}
-          bad=[]
-          for i, exp in enumerate(expected):
-              path=f'v02_b64/part_{i:02d}'
-              req=urllib.request.Request(f'https://api.github.com/repos/{repo}/contents/{path}?ref={branch}',headers=headers)
-              with urllib.request.urlopen(req) as r: obj=json.load(r)
-              raw=base64.b64decode(obj['content'])
-              sha=hashlib.sha1(b'blob '+str(len(raw)).encode()+bytes([0])+raw).hexdigest()
-              ok=sha==exp
-              print(i, len(raw), sha, 'OK' if ok else 'BAD')
-              if not ok: bad.append(i)
-          print('bad=',bad)
+
+          repo = os.environ['REPO']
+          branch = os.environ['BRANCH']
+          token = os.environ['GH_TOKEN']
+          headers = {
+              'Authorization': f'Bearer {token}',
+              'Accept': 'application/vnd.github+json',
+              'X-GitHub-Api-Version': '2022-11-28',
+          }
+
+          def get_obj(path):
+              req = urllib.request.Request(f'https://api.github.com/repos/{repo}/contents/{path}?ref={branch}', headers=headers)
+              with urllib.request.urlopen(req) as r:
+                  return json.load(r)
+
+          def get_raw(path):
+              return base64.b64decode(get_obj(path)['content'])
+
+          encoded_parts = []
+          for i in range(11):
+              if i == 6:
+                  raw = b''.join(get_raw(f'v02_fix06/part_{j:02d}') for j in range(4))
+              elif i == 9:
+                  raw = b''.join(get_raw(f'v02_fix09/part_{j:02d}') for j in range(4))
+              else:
+                  raw = get_raw(f'v02_b64/part_{i:02d}')
+              encoded_parts.append(raw)
+
+          notebook = base64.b64decode(b''.join(encoded_parts), validate=True)
+          obj = json.loads(notebook)
+          git_sha = hashlib.sha1(b'blob ' + str(len(notebook)).encode() + bytes([0]) + notebook).hexdigest()
+          print('assembled_bytes=', len(notebook), flush=True)
+          print('cells=', len(obj.get('cells', [])), flush=True)
+          print('nbformat=', obj.get('nbformat'), flush=True)
+          print('git_sha=', git_sha, flush=True)
+          assert obj.get('nbformat') == 4
+          assert len(obj.get('cells', [])) == 37
+          assert git_sha == 'eb4a5f92f774ec4fd058aea0106bffba3bed664a'
+
+          path = 'EventNet_V02_Colab.ipynb'
+          current = get_obj(path)
+          payload = json.dumps({
+              'message': 'Repair full EventNet V0.2 Colab notebook',
+              'content': base64.b64encode(notebook).decode(),
+              'sha': current['sha'],
+              'branch': branch,
+          }).encode()
+          req = urllib.request.Request(
+              f'https://api.github.com/repos/{repo}/contents/{path}',
+              data=payload,
+              method='PUT',
+              headers={**headers, 'Content-Type': 'application/json'},
+          )
+          with urllib.request.urlopen(req) as r:
+              result = json.load(r)
+          print('written_sha=', result['content']['sha'], flush=True)
+          assert result['content']['sha'] == git_sha
           PY
