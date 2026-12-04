@@ -1,5 +1,13 @@
 import torch
-from eventnet_v01 import Config, make_dataset, make_default_models, make_loader, move_batch, compute_training_loss
+from eventnet_v01 import (
+    Config,
+    compute_training_loss,
+    make_dataset,
+    make_default_models,
+    make_loader,
+    move_batch,
+    seed_everything,
+)
 
 
 def test_event_optimizer_stability():
@@ -14,10 +22,13 @@ def test_event_optimizer_stability():
         test_max_hops=16,
         device="cuda" if torch.cuda.is_available() else "cpu",
     )
+    seed_everything(cfg.seed)
     ds = make_dataset(256, 1, 8, cfg, seed=321)
     loader = make_loader(ds, cfg.batch_size, True, cfg.device)
     model = make_default_models(cfg)["event_learned"].to(cfg.device)
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    opt = torch.optim.AdamW(
+        model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
+    )
     model.train()
 
     for step, batch in enumerate(loader):
@@ -36,13 +47,27 @@ def test_event_optimizer_stability():
 
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
         opt.step()
-        assert diag["logical_updates"].mean().item() > 0.0, "router collapsed to zero updates"
+        assert (
+            diag["logical_updates"].mean().item() > 0.0
+        ), "router collapsed to zero updates"
 
 
-def main():
+def test_seeded_datasets():
+    cfg = Config(test_max_hops=8)
+    for task in ("reachability", "path_parity"):
+        first = make_dataset(8, 1, 5, cfg, seed=123, task=task)
+        second = make_dataset(8, 1, 5, cfg, seed=123, task=task)
+        for sample, repeated in zip(first, second):
+            assert all(
+                torch.equal(value, repeated[key]) for key, value in sample.items()
+            )
+            assert sample["completion_steps"] >= 1
+
+
+def test_model_forward_and_backward():
     cfg = Config(
         hidden_dim=16,
-        top_k=3,
+        top_k=1,
         train_min_steps=6,
         train_max_steps=8,
         test_max_steps=12,
@@ -51,6 +76,7 @@ def main():
         batch_size=8,
         device="cuda" if torch.cuda.is_available() else "cpu",
     )
+    seed_everything(cfg.seed)
     ds = make_dataset(32, 1, 5, cfg, seed=123)
     batch = move_batch(next(iter(make_loader(ds, 8, False, cfg.device))), cfg.device)
 
@@ -61,21 +87,33 @@ def main():
         logits, diag = model(batch, max_steps_override=runtime, return_aux=True)
         assert logits.shape == (8, 2), (name, logits.shape)
         assert torch.isfinite(logits).all(), name
-        assert "halt_logits" in diag
+        expected_steps = cfg.train_max_hops if runtime is None else runtime
+        assert diag["halt_logits"].shape == (8, expected_steps), name
+        assert diag["step_logits"].shape == (8, expected_steps, 2), name
+
+        if name == "event_learned":
+            # A tight budget creates competition. Test the classification gradient
+            # separately from scheduler regularization.
+            answer_loss = torch.nn.functional.cross_entropy(logits, batch["label"])
+            gradients = torch.autograd.grad(
+                answer_loss, tuple(model.scheduler.parameters()), retain_graph=True
+            )
+            assert any(
+                grad.count_nonzero().item() for grad in gradients
+            ), "the scheduler received no classification gradient under competition"
+            assert (diag["logical_updates"] <= cfg.top_k * expected_steps).all()
+
         loss, _ = compute_training_loss(logits, diag, batch, cfg)
         assert torch.isfinite(loss), name
         loss.backward()
+        assert all(
+            p.grad is None or torch.isfinite(p.grad).all() for p in model.parameters()
+        ), name
 
-        if name == "event_learned":
-            sched_grad = sum(
-                float(p.grad.abs().sum())
-                for p in model.scheduler.parameters()
-                if p.grad is not None
-            )
-            assert sched_grad > 0.0, "scheduler received no task gradient"
-            assert (diag["logical_updates"] <= cfg.top_k * 8 + 1e-6).all()
 
-    assert (batch["completion_steps"] >= 1).all()
+def main():
+    test_seeded_datasets()
+    test_model_forward_and_backward()
     test_event_optimizer_stability()
     print("All V0.1 smoke tests passed.")
 

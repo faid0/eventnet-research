@@ -1,0 +1,31 @@
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Default experiment outputs and local run directories
+/outputs_v01/
+/eventnet_v01_outputs/
+/eventnet_v02_results/
+/eventnet_v01_results.zip
+/eventnet_v02_results.zip
+
+# Local secrets and editor files
+.env
+.env.*
+!.env.example
+.netrc
+.git-credentials
+credentials.json
+secrets.json
+*.pem
+*.key
+*.pfx
+*.swp
+*~
+.DS_Store
